@@ -90,7 +90,7 @@ gh secret set SITE_URL
 
 ### 5. First deploy
 
-Merge or push to `main`, or run **Deploy** by hand from the Actions tab. Watch the steps. The first run uploads everything and runs `npm ci`; later runs skip it unless the lockfile changed.
+Merge or push to `main`, or run **Deploy** by hand from the Actions tab. Watch the steps. (A fresh fork's first run stops at **Validate required secrets** and names whatever is missing. That is expected, and nothing has been uploaded at that point.) The first run uploads everything and runs `npm ci`; later runs skip it unless the lockfile changed.
 
 ### 6. The everyday flow
 
