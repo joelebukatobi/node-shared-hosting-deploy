@@ -1,0 +1,183 @@
+name: Deploy
+
+# A push to main deploys. You can also run it by hand from the Actions tab.
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Two deploys at once would fight over the same folder. The newer one wins.
+concurrency:
+  group: deploy
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    env:
+      CPANEL_FTP_HOST: ${{ secrets.CPANEL_FTP_HOST }}
+      CPANEL_FTP_USER: ${{ secrets.CPANEL_FTP_USER }}
+      CPANEL_FTP_PASSWORD: ${{ secrets.CPANEL_FTP_PASSWORD }}
+      CPANEL_SSH_KEY: ${{ secrets.CPANEL_SSH_KEY }}
+      DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+      SITE_URL: ${{ secrets.SITE_URL }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      # This app has no bundler, so "build" is only the stamp. It is what lets the
+      # pipeline later prove the server is running THIS commit and not an old one.
+      - name: Stamp the build with the commit SHA
+        run: |
+          mkdir -p dist
+          echo "${GITHUB_SHA}" > dist/asset-version.txt
+
+      # Fail by name, before anything is uploaded, instead of halfway through.
+      - name: Validate required secrets
+        run: |
+          for name in CPANEL_FTP_HOST CPANEL_FTP_USER CPANEL_FTP_PASSWORD CPANEL_SSH_KEY DEPLOY_PATH SITE_URL; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing secret: $name"
+              missing=1
+            fi
+          done
+          [ -z "${missing:-}" ]
+
+      # Over SSH the app lives at /home/you/myapp. Over FTP, cPanel logs you in
+      # AT /home/you, so the same folder is just /myapp/. One secret, two paths.
+      - name: Work out the FTP and SSH paths
+        id: paths
+        run: |
+          set -e
+          DEPLOY_DIR="$(printf '%s' "$DEPLOY_PATH" | tr -d '\r' | sed 's/^ *//;s/ *$//')"
+          FTP_DIR="$DEPLOY_DIR"
+          HOME_PREFIX="/home/${CPANEL_FTP_USER}"
+          if [ "${FTP_DIR#${HOME_PREFIX}}" != "$FTP_DIR" ]; then
+            FTP_DIR="${FTP_DIR#${HOME_PREFIX}}"
+          fi
+          case "$FTP_DIR" in /*) ;; *) FTP_DIR="/$FTP_DIR" ;; esac
+          case "$FTP_DIR" in */) ;; *) FTP_DIR="$FTP_DIR/" ;; esac
+          echo "deploy_dir=$DEPLOY_DIR" >> "$GITHUB_OUTPUT"
+          echo "ftp_dir=$FTP_DIR" >> "$GITHUB_OUTPUT"
+          echo "FTP directory: $FTP_DIR"
+
+      # node_modules and .env stay on the server; the SSH step installs the former
+      # and you create the latter once by hand.
+      - name: Upload files over FTP
+        uses: SamKirkland/FTP-Deploy-Action@v4.4.0
+        with:
+          server: ${{ env.CPANEL_FTP_HOST }}
+          username: ${{ env.CPANEL_FTP_USER }}
+          password: ${{ env.CPANEL_FTP_PASSWORD }}
+          protocol: ftps
+          port: 21
+          local-dir: ./
+          server-dir: ${{ steps.paths.outputs.ftp_dir }}
+          state-name: .ftp-deploy-sync-state.json
+          exclude: |
+            **/.git*/**
+            **/.git*
+            **/node_modules/**
+            **/.env*
+            **/.github/**
+            **/test/**
+            **/.DS_Store
+
+      # Install only when the lockfile changed, using the SAME Node that cPanel
+      # runs the app with, then touch tmp/restart.txt so Passenger restarts it.
+      - name: Install dependencies and restart over SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ env.CPANEL_FTP_HOST }}
+          username: ${{ env.CPANEL_FTP_USER }}
+          key: ${{ env.CPANEL_SSH_KEY }}
+          port: 22
+          script: |
+            set -e
+            set -o pipefail
+            [ -f ~/.bashrc ] && source ~/.bashrc
+
+            DEPLOY_DIR="${{ steps.paths.outputs.deploy_dir }}"
+            cd "$DEPLOY_DIR" || { echo "::error::Cannot cd to $DEPLOY_DIR"; exit 1; }
+            echo "Deploy directory: $(pwd)"
+
+            LOCK_HASH_FILE=".package-lock.sha256"
+            CURRENT_LOCK_HASH="$(sha256sum package-lock.json | awk '{print $1}')"
+            PREVIOUS_LOCK_HASH="$(cat "$LOCK_HASH_FILE" 2>/dev/null || true)"
+
+            if [ ! -d node_modules ] || [ "$CURRENT_LOCK_HASH" != "$PREVIOUS_LOCK_HASH" ]; then
+              APP_NAME="$(basename "$DEPLOY_DIR")"
+              NODEVENV_ACTIVATE="$(ls "$HOME"/nodevenv/"$APP_NAME"/*/bin/activate 2>/dev/null | head -1)"
+              if [ -z "$NODEVENV_ACTIVATE" ]; then
+                echo "::error::No cPanel Node environment found for '$APP_NAME'. Refusing to npm ci with an unverified node."
+                exit 1
+              fi
+              source "$NODEVENV_ACTIVATE"
+              echo "Node $(node --version) from $(command -v node)"
+              npm ci --omit=dev --no-audit --no-fund
+              printf '%s\n' "$CURRENT_LOCK_HASH" > "$LOCK_HASH_FILE"
+            else
+              echo "Lockfile unchanged, skipping npm ci"
+            fi
+
+            mkdir -p tmp
+            date -u +"%Y-%m-%dT%H:%M:%SZ deploy ${{ github.sha }}" > tmp/restart.txt
+            echo "Restart requested"
+
+      # Green so far only means the upload finished. These steps find out whether
+      # the app actually started. continue-on-error lets the retry below run.
+      - name: Health check
+        id: health
+        continue-on-error: true
+        env:
+          EXPECTED_ASSET_VERSION: ${{ github.sha }}
+          EXPECTED_ENV: production
+        run: bash scripts/verify-remote-health.sh "${SITE_URL%/}/health" 20 15 10 180
+
+      # Passenger sometimes fails to spawn the app after restart.txt and keeps
+      # serving an error page until it is restarted again. Print the app's own
+      # log, ask for one more restart, and look again before declaring failure.
+      - name: Show the app log and restart once more
+        if: steps.health.outcome == 'failure'
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ env.CPANEL_FTP_HOST }}
+          username: ${{ env.CPANEL_FTP_USER }}
+          key: ${{ env.CPANEL_SSH_KEY }}
+          port: 22
+          script: |
+            cd "${{ steps.paths.outputs.deploy_dir }}"
+            if [ -f stderr.log ]; then tail -n 40 stderr.log; else echo "No stderr.log in the app folder"; fi
+            mkdir -p tmp
+            date > tmp/restart.txt
+            echo "Second restart requested"
+
+      - name: Health check after the second restart
+        if: steps.health.outcome == 'failure'
+        env:
+          EXPECTED_ASSET_VERSION: ${{ github.sha }}
+          EXPECTED_ENV: production
+        run: bash scripts/verify-remote-health.sh "${SITE_URL%/}/health" 20 15 10 300
+
+      - name: Verify the new files are the ones being served
+        run: bash scripts/verify-remote-artifacts.sh "$SITE_URL" "${{ github.sha }}"
+
+      - name: Smoke test the routes
+        run: bash scripts/verify-remote-smoke.sh "$SITE_URL"

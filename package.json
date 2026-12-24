@@ -1,0 +1,17 @@
+{
+  "name": "node-shared-hosting-deploy",
+  "version": "1.0.0",
+  "description": "A tiny Node server with a push-to-deploy pipeline for cPanel shared hosting, built on GitHub Actions.",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "dotenv": "^16.4.5"
+  }
+}

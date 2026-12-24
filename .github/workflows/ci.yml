@@ -1,0 +1,21 @@
+name: CI
+
+# Runs the tests on every pull request and on every branch except main.
+# main is covered by the Deploy workflow, which runs the same tests first.
+on:
+  pull_request:
+  push:
+    branches-ignore:
+      - main
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
